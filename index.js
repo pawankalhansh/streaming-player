@@ -1,5 +1,7 @@
 const express = require('express');
 const axios = require('axios');
+const { assertPublicUrl, checkHostSync } = require('./url-guard');
+require('./url-guard').protectAxios(axios);
 const cors = require('cors');
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
@@ -9,6 +11,17 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.static('public'));
+// Every endpoint that fetches a ?url= refuses private addresses (localhost, LAN, cloud metadata)
+app.use(['/proxy', '/playlist', '/api/status', '/api/parse-m3u', '/api/scrape', '/api/drm-key'], async (req, res, next) => {
+    const raw = req.query.url;
+    if (!raw) return next();
+    try {
+        await assertPublicUrl(String(raw).split('|')[0]);
+        next();
+    } catch (e) {
+        res.status(400).json({ success: false, error: e.message });
+    }
+});
 
 const DEFAULT_SOURCE = 'https://fcapi.amitbala1993.workers.dev/';
 
@@ -157,9 +170,12 @@ app.get('/api/parse-m3u', async (req, res) => {
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
+let scrapeBusy = false;
 app.get('/api/scrape', async (req, res) => {
+    if (scrapeBusy) return res.status(429).json({ success: false, error: 'Another scrape is running, try again in a minute' });
     const targetUrl = req.query.url;
     if (!targetUrl) return res.status(400).json({ success: false, error: 'URL required' });
+    scrapeBusy = true;
     let browser;
     try {
         const opts = { headless: 'new', args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'] };
@@ -169,7 +185,7 @@ app.get('/api/scrape', async (req, res) => {
         await page.setUserAgent(HEADER_PROFILES.default['User-Agent']);
         const found = new Set();
         await page.setRequestInterception(true);
-        page.on('request', r => { const u = r.url(); if (u.includes('.m3u8') || u.includes('.mpd')) found.add(u); r.continue(); });
+        page.on('request', r => { const u = r.url(); try { if (/^https?:/i.test(u)) checkHostSync(new URL(u).hostname.replace(/^\[|\]$/g, '')); } catch (e) { return r.abort(); } if (u.includes('.m3u8') || u.includes('.mpd')) found.add(u); r.continue(); });
         await page.goto(targetUrl, { waitUntil: 'networkidle2', timeout: 60000 });
         for (const s of ['button[aria-label="Play"]', '.play-button', 'video', '[class*="play"]']) {
             try { const el = await page.$(s); if (el) { await el.click(); await new Promise(r => setTimeout(r, 4000)); break; } } catch (e) {}
@@ -178,7 +194,7 @@ app.get('/api/scrape', async (req, res) => {
         const links = Array.from(found).map(l => ({ url: l, name: 'Scraped Stream', logo: '', group: l.includes('.mpd') ? 'DASH' : 'HLS' }));
         res.json({ success: true, count: links.length, streams: links, links });
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
-    finally { if (browser) await browser.close(); }
+    finally { scrapeBusy = false; if (browser) await browser.close(); }
 });
 
 // DRM Key Proxy — fetches key server-side to avoid CORS
